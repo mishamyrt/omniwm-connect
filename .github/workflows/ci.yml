@@ -1,0 +1,119 @@
+name: Build and release
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check architecture and version
+        run: |
+          test "$(uname -m)" = arm64
+          version="$(make -s version)"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            test "$GITHUB_REF_NAME" = "v$version"
+          fi
+      - name: Build and test
+        run: |
+          rustup default stable
+          rustup component add clippy rustfmt
+          make check stage
+      - name: Download rcodesign
+        if: github.ref_type == 'tag'
+        working-directory: ${{ runner.temp }}
+        run: |
+          file=apple-codesign-0.29.0-aarch64-apple-darwin.tar.gz
+          curl -fsSLo "$file" "https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign/0.29.0/$file"
+          echo "d1a532150adaf90048260d76359261aa716abafc45c53c5dc18845029184334a  $file" | shasum -a 256 -c -
+          tar -xzf "$file" --strip-components=1 "${file%.tar.gz}/rcodesign"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - name: Sign release
+        if: github.ref_type == 'tag'
+        env:
+          SIGNING_CERTIFICATE: ${{ secrets.OMNIWM_CONNECT_SIGNING_CERTIFICATE }}
+          SIGNING_PASSWORD: ${{ secrets.OMNIWM_CONNECT_SIGNING_CERTIFICATE_PASSWORD }}
+        run: bash scripts/sign.sh
+      - name: Package and test Homebrew installation
+        run: |
+          make archive
+          make install-local
+          brew test local/omniwm-connect/omniwm-connect
+          python3 tests/smoke.py --prefix "$(brew --prefix omniwm-connect)"
+      - uses: actions/upload-artifact@v7
+        if: github.ref_type == 'tag'
+        with:
+          name: release-arm64
+          path: target/omniwm-connect_v*_darwin_arm64.tar.gz
+          if-no-files-found: error
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: release
+      cancel-in-progress: false
+    env:
+      GH_REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-arm64
+          path: dist
+      - name: Checkout Homebrew tap
+        uses: actions/checkout@v7
+        with:
+          repository: mishamyrt/homebrew-tap
+          ref: main
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: homebrew-tap
+      - name: Publish release and generate formula from its archive
+        run: |
+          archive="omniwm-connect_${GITHUB_REF_NAME}_darwin_arm64.tar.gz"
+          if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            (cd dist && sha256sum "$archive" > SHA256SUMS)
+            gh release create "$GITHUB_REF_NAME" "dist/$archive" dist/SHA256SUMS \
+              --verify-tag --draft --generate-notes --title "$GITHUB_REF_NAME"
+          fi
+          gh release download "$GITHUB_REF_NAME" --dir published --pattern "$archive" --pattern SHA256SUMS
+          (cd published && sha256sum "$archive" | cmp - SHA256SUMS)
+          python3 scripts/homebrew_formula.py "$(make -s version)" published --repository "$GITHUB_REPOSITORY" \
+            > homebrew-tap/Formula/omniwm-connect.rb
+          if [[ "$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)" == true ]]; then
+            gh release edit "$GITHUB_REF_NAME" --draft=false
+          fi
+      - name: Update Homebrew tap
+        working-directory: homebrew-tap
+        run: |
+          formula=Formula/omniwm-connect.rb
+          previous=$(git show "HEAD:$formula" 2>/dev/null | sed -n 's/^  version "\(.*\)"/\1/p' || true)
+          if [[ -n "$previous" ]] && ! printf '%s\n' "$previous" "${GITHUB_REF_NAME#v}" | sort -VC; then
+            echo "Tap already contains a newer version ($previous)"
+            exit 0
+          fi
+          git add "$formula"
+          if git diff --cached --quiet; then exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "chore: update omniwm-connect to $GITHUB_REF_NAME"
+          git pull --rebase origin main
+          git push origin HEAD:main

@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key><string>omniwm-connect-notify</string>
+    <key>CFBundleIdentifier</key><string>co.myrt.omniwm-connect.notifications</string>
+    <key>CFBundleName</key><string>OmniWM Connect</string>
+    <key>CFBundleDisplayName</key><string>OmniWM Connect</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleVersion</key><string>2</string>
+    <key>LSMinimumSystemVersion</key><string>26.0</string>
+    <key>LSUIElement</key><true/>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Find and communicate with KDE Connect devices on your local network.</string>
+    <key>NSBonjourServices</key><array><string>_kdeconnect._udp</string></array>
+</dict>
+</plist>

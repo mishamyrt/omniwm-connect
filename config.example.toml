@@ -1,0 +1,10 @@
+device_name = "Mac"
+system_notifications = true
+sound = false
+# Sync plain text with paired devices. Unmarked secrets can be shared.
+clipboard = false
+udp_port = 1716
+broadcast = true
+mdns = true
+# Additional IPv4 addresses for directed discovery.
+hosts = []
