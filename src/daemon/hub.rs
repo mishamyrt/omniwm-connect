@@ -21,6 +21,11 @@ pub const BATTERY: &str = "kdeconnect.battery";
 pub const CONNECTIVITY: &str = "kdeconnect.connectivity_report";
 pub const CONNECTIVITY_REQUEST: &str = "kdeconnect.connectivity_report.request";
 pub const NOTE: &str = "kdeconnect.notification";
+pub const NOTE_ACTION: &str = "kdeconnect.notification.action";
+pub const NOTE_REPLY: &str = "kdeconnect.notification.reply";
+pub const TELEPHONY: &str = "kdeconnect.telephony";
+const INCOMING_CALL: &str = "kdeconnect.telephony.ringing";
+const MISSED_CALL: &str = "kdeconnect.telephony.missedCall";
 const NOTE_REQUEST: &str = "kdeconnect.notification.request";
 const PAIR: &str = "kdeconnect.pair";
 const PAIR_TIMEOUT: Duration = Duration::from_secs(30);
@@ -51,6 +56,7 @@ pub struct Link {
     pub accepts_clipboard_connect: bool,
     pub address: std::net::IpAddr,
     pub supports_connectivity: bool,
+    pub supports_telephony: bool,
     pub accepts_connectivity_request: bool,
     pub outgoing: bool,
     pub opened: Instant,
@@ -267,6 +273,7 @@ impl Hub {
     }
 
     pub fn disconnect(&mut self, id: &str) {
+        self.end_ringing(id);
         if let Some(t) = self.trust.get(id) {
             self.devices.insert(
                 id.to_owned(),
@@ -301,6 +308,9 @@ impl Hub {
         }
         super::save(&self.path, &serde_json::to_vec_pretty(&next)?)?;
         self.trust = next;
+        if !paired {
+            self.end_ringing(id);
+        }
         let d = self.devices.get_mut(id).unwrap();
         d.pairing = None;
         if !paired {
@@ -333,6 +343,7 @@ impl Hub {
                 "charging": d.charging,
                 "address": d.link.as_ref().map(|link| link.address),
                 "supportsConnectivity": d.link.as_ref().is_some_and(|link| link.supports_connectivity),
+                "supportsTelephony": d.link.as_ref().is_some_and(|link| link.supports_telephony),
                 "networks": d.networks,
                 "canSendClipboard": self.config.clipboard && paired && d.link.as_ref().is_some_and(|l| l.accepts_clipboard),
                 "canRing": paired && d.link.as_ref().is_some_and(|l| l.can_ring),
@@ -378,12 +389,8 @@ impl Hub {
         self.expire();
         match name {
             "status" => return Ok(self.summary()),
-            "dismiss" => {
-                self.dismiss(
-                    args["identifier"]
-                        .as_str()
-                        .context("notification ID required")?,
-                )?;
+            "dismiss" | "notificationAction" | "notificationReply" => {
+                self.notification_action(name, args)?;
                 return Ok(json!(true));
             }
             "discover" => {
@@ -534,6 +541,8 @@ impl Hub {
             }
         } else if paired && kind == NOTE {
             self.notification(id, b);
+        } else if paired && kind == TELEPHONY {
+            self.telephony(id, b);
         }
         Ok(())
     }
@@ -583,21 +592,50 @@ impl Hub {
         }
     }
 
-    fn dismiss(&mut self, identifier: &str) -> Result<()> {
+    fn notification_action(&mut self, name: &str, args: &Value) -> Result<()> {
+        let identifier = args["identifier"]
+            .as_str()
+            .context("notification ID required")?;
         // Device IDs cannot contain '/', Android notification keys can.
         let (device, id) = identifier
             .split_once('/')
             .context("invalid notification identifier")?;
         ensure!(self.trust.contains_key(device), "device no longer paired");
         let link = self.devices.get(device).context("unknown device")?.link()?;
-        ensure!(
-            self.notes
-                .iter()
-                .any(|note| note.device == device && note.id == id && note.clearable),
-            "notification no longer active or clearable"
-        );
-        link.send(NOTE_REQUEST, json!({"cancel": id}))?;
-        self.remove_notification(device, id);
+        let note = self
+            .notes
+            .iter()
+            .find(|n| n.device == device && n.id == id)
+            .context("notification no longer active")?;
+        match name {
+            "dismiss" => {
+                ensure!(note.clearable, "notification cannot be dismissed");
+                link.send(NOTE_REQUEST, json!({"cancel": id}))?;
+                self.remove_notification(device, id);
+            }
+            "notificationAction" => {
+                let action = args["action"].as_str().context("action required")?;
+                ensure!(
+                    note.actions.iter().any(|a| a == action),
+                    "action unavailable"
+                );
+                link.send(NOTE_ACTION, json!({"key":id,"action":action}))?;
+            }
+            "notificationReply" => {
+                let reply_id = note.reply_id.as_deref().context("reply unavailable")?;
+                ensure!(args["requestReplyId"] == reply_id, "stale reply");
+                let message = args["message"].as_str().context("reply required")?;
+                ensure!(
+                    !message.trim().is_empty() && message.len() <= 8192,
+                    "invalid reply length"
+                );
+                link.send(
+                    NOTE_REPLY,
+                    json!({"requestReplyId":reply_id,"message":message}),
+                )?;
+            }
+            _ => bail!("unknown notification action"),
+        }
         Ok(())
     }
 
@@ -613,6 +651,50 @@ impl Hub {
         }
     }
 
+    fn end_ringing(&mut self, device: &str) {
+        if self
+            .notes
+            .iter()
+            .any(|n| n.device == device && n.id == INCOMING_CALL)
+        {
+            self.remove_notification(device, INCOMING_CALL);
+        }
+    }
+
+    fn telephony(&mut self, device: &str, b: &Value) {
+        // Android sends the string "true" as well as the protocol's boolean.
+        let cancelled = b["isCancel"] == true || b["isCancel"] == "true";
+        let (id, label) = match b["event"].as_str() {
+            Some("ringing") if !cancelled => (INCOMING_CALL, "Incoming Call"),
+            Some("ringing" | "talking") => return self.end_ringing(device),
+            Some("missedCall") if cancelled => {
+                return self.remove_notification(device, MISSED_CALL);
+            }
+            Some("missedCall") => {
+                self.end_ringing(device);
+                (MISSED_CALL, "Missed Call")
+            }
+            _ => return,
+        };
+        let caller = ["contactName", "phoneNumber"]
+            .into_iter()
+            .filter_map(|key| b[key].as_str())
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+            .unwrap_or("Unknown caller");
+        self.post_notification(Notification {
+            id: id.into(),
+            device: device.into(),
+            app: label.into(),
+            title: caller[..caller.floor_char_boundary(256)].into(),
+            text: self.devices[device].name.clone(),
+            clearable: false,
+            silent: false,
+            actions: vec![],
+            reply_id: None,
+        });
+    }
+
     fn notification(&mut self, device: &str, b: &Value) {
         let Some(id) = b["id"]
             .as_str()
@@ -620,7 +702,9 @@ impl Hub {
         else {
             return;
         };
-        let same = |n: &Notification| n.device == device && n.id == id;
+        if matches!(id, INCOMING_CALL | MISSED_CALL) {
+            return;
+        }
         if b["isCancel"] == true {
             self.remove_notification(device, id);
             return;
@@ -629,7 +713,24 @@ impl Hub {
             let s = b[key].as_str().filter(|s| !s.is_empty()).unwrap_or(default);
             s[..s.floor_char_boundary(len)].to_owned()
         };
-        let note = Notification {
+        // Keep exact titles: Android uses them as keys, not just display labels.
+        let mut actions = Vec::new();
+        // Leave room for all fields and worst-case JSON escaping in a 64 KiB IPC frame.
+        let mut budget = 6144;
+        if let Some(items) = b["actions"].as_array() {
+            for title in items.iter().filter_map(Value::as_str) {
+                if title.trim().is_empty()
+                    || title.len() + 3 > budget
+                    || title.contains('\0')
+                    || actions.iter().any(|a| a == title)
+                {
+                    continue;
+                }
+                budget -= title.len() + 3;
+                actions.push(title.to_owned());
+            }
+        }
+        self.post_notification(Notification {
             device: device.into(),
             id: id.into(),
             app: field("appName", &self.devices[device].name, 128),
@@ -637,21 +738,33 @@ impl Hub {
             text: field("text", b["ticker"].as_str().unwrap_or_default(), 2048),
             silent: b["silent"] == true,
             clearable: b["isClearable"] == true,
-        };
-        if self.notes.iter().any(|n| n == &note) {
+            actions,
+            reply_id: b["requestReplyId"]
+                .as_str()
+                .filter(|s| !s.is_empty() && s.len() <= 1024 && !s.contains('\0'))
+                .map(str::to_owned),
+        });
+    }
+
+    fn post_notification(&mut self, note: Notification) {
+        if self.notes.contains(&note) {
             return;
         }
-        self.notes.retain(|n| !same(n));
         if self.notifications.is_some() && !note.silent {
             self.notify(NotificationCommand::Show(note.clone(), self.config.sound));
         }
         let event = json!(["event", "notification", note]);
-        self.notes.insert(0, note);
-        self.notes.truncate(64);
-        while serde_json::to_vec(&self.notes).unwrap().len() > 64000 {
-            self.notes.pop();
+        // A missed call is a one-shot event with no corresponding Android notification key.
+        if note.id != MISSED_CALL {
+            self.notes
+                .retain(|n| n.device != note.device || n.id != note.id);
+            self.notes.insert(0, note);
+            self.notes.truncate(64);
+            while serde_json::to_vec(&self.notes).unwrap().len() > 64000 {
+                self.notes.pop();
+            }
+            self.publish();
         }
-        self.publish();
         let _ = self.updates.try_broadcast(event.to_string());
     }
 }
@@ -659,6 +772,70 @@ impl Hub {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn call_banners_follow_android_call_state() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut hub = Hub::new(dir.path().into(), Config::default())?;
+        let (tx, rx) = channel::unbounded();
+        hub.notifications = Some(tx);
+        let incoming = json!({"type":TELEPHONY, "body":{
+            "event":"ringing","contactName":"Alex","phoneNumber":"555"
+        }});
+        hub.receive("phone", incoming.clone())?;
+        assert!(rx.is_empty());
+        hub.devices.insert(
+            "phone".into(),
+            Device {
+                name: "Pixel".into(),
+                ..Device::default()
+            },
+        );
+        hub.trust.insert(
+            "phone".into(),
+            Trusted {
+                name: "Pixel".into(),
+                certificate: String::new(),
+                version: 8,
+            },
+        );
+        for end in [
+            json!({"event":"talking"}),
+            json!({"event":"ringing","isCancel":"true"}),
+            json!({"event":"ringing","isCancel":true}),
+        ] {
+            hub.receive("phone", incoming.clone())?;
+            hub.receive("phone", incoming.clone())?;
+            assert!(matches!(rx.try_recv()?, NotificationCommand::Show(n, false)
+                if n.app == "Incoming Call" && n.title == "Alex" && n.text == "Pixel" && !n.clearable));
+            assert_eq!(hub.notes.len(), 1);
+            hub.receive("phone", json!({"type":TELEPHONY,"body":end}))?;
+            assert!(matches!(rx.try_recv()?, NotificationCommand::Remove(id)
+                if id == format!("phone/{INCOMING_CALL}")));
+            assert!(hub.notes.is_empty() && rx.is_empty());
+        }
+        hub.receive(
+            "phone",
+            json!({"type":TELEPHONY,"body":{
+                "event":"missedCall","contactName":" ","phoneNumber":"555"
+            }}),
+        )?;
+        assert!(matches!(rx.try_recv()?, NotificationCommand::Show(n, _)
+            if n.app == "Missed Call" && n.title == "555"));
+        assert!(hub.notes.is_empty());
+        hub.receive(
+            "phone",
+            json!({"type":TELEPHONY,"body":{"event":"ringing"}}),
+        )?;
+        assert!(
+            matches!(rx.try_recv()?, NotificationCommand::Show(n, _) if n.title == "Unknown caller")
+        );
+        hub.disconnect("phone");
+        assert!(matches!(rx.try_recv()?, NotificationCommand::Remove(_)));
+        assert!(hub.notes.is_empty());
+        Ok(())
+    }
+
     #[test]
     fn report_distinguishes_no_service_from_unavailable_data() {
         let data = json!({"signalStrengths":{

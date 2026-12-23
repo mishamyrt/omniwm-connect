@@ -34,8 +34,10 @@ def exercise(directory, listener, udp_port, env, device, version, notification_a
 
     identity = dict(deviceName="Test phone", deviceId=device, protocolVersion=version,
                     deviceType="phone", incomingCapabilities=["kdeconnect.findmyphone.request",
-                        "kdeconnect.connectivity_report.request", "kdeconnect.notification.request"],
-                    outgoingCapabilities=["kdeconnect.battery", "kdeconnect.connectivity_report", "kdeconnect.notification"])
+                        "kdeconnect.connectivity_report.request", "kdeconnect.notification.request",
+                        "kdeconnect.notification.action", "kdeconnect.notification.reply"],
+                    outgoingCapabilities=["kdeconnect.battery", "kdeconnect.connectivity_report",
+                                          "kdeconnect.notification", "kdeconnect.telephony"])
     hello = packet("identity", **identity, tcpPort=listener.getsockname()[1])
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
         for _ in range(25):
@@ -56,6 +58,8 @@ def exercise(directory, listener, udp_port, env, device, version, notification_a
             plain += byte
         local = json.loads(plain)["body"]
         assert local["targetDeviceId"] == device
+        assert "kdeconnect.telephony" in local["incomingCapabilities"]
+        assert {"kdeconnect.notification.action", "kdeconnect.notification.reply"} <= set(local["outgoingCapabilities"])
         for direction in ("incomingCapabilities", "outgoingCapabilities"):
             assert not any(kind.startswith("kdeconnect.clipboard") for kind in local[direction])
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -95,7 +99,8 @@ def exercise(directory, listener, udp_port, env, device, version, notification_a
             channel.sendall(packet("battery", currentCharge=61, isCharging=True))
             key = "test/123"
             channel.sendall(packet("notification", id=key, appName="OmniWM Connect · Test",
-                                   text="Click Hide to dismiss this notification.", isClearable=True))
+                                   text="Notification actions", isClearable=True,
+                                   actions=["Mark as Read", "Mute", "Archive"], requestReplyId="test-reply"))
             for _ in range(30):
                 status = cli("status")[0]
                 if status["notifications"] == 1:
@@ -104,13 +109,21 @@ def exercise(directory, listener, udp_port, env, device, version, notification_a
             assert status["paired"] and status["charging"] and status["battery"] == 61
             assert status["notifications"] == 1
             assert status["networks"] == [sim] and status["supportsConnectivity"]
+            assert status["supportsTelephony"]
             assert status["address"] == LOCAL
             if notification_action:
-                print("Click Hide on the test notification.", flush=True)
+                print("Choose Hide, Mark as Read or Reply with 'OK' on the test notification.", flush=True)
                 channel.settimeout(120)
                 try:
-                    assert read("notification.request") == {"cancel": key}
-                    assert cli("status")[0]["notifications"] == 0
+                    action = json.loads(stream.readline())
+                    expected = {
+                        "kdeconnect.notification.request": {"cancel": key},
+                        "kdeconnect.notification.action": {"key": key, "action": "Mark as Read"},
+                        "kdeconnect.notification.reply": {"requestReplyId": "test-reply", "message": "OK"},
+                    }
+                    assert action["body"] == expected[action["type"]]
+                    assert cli("status")[0]["notifications"] == int("cancel" not in action["body"])
+                    print("Received", action["type"], flush=True)
                 finally:
                     channel.settimeout(5)
                     channel.sendall(packet("notification", id=key, isCancel=True))

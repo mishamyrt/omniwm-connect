@@ -17,28 +17,32 @@ use objc2_user_notifications::{
     UNNotificationAction, UNNotificationActionOptions, UNNotificationCategory,
     UNNotificationCategoryOptions, UNNotificationPresentationOptions as Presentation,
     UNNotificationRequest, UNNotificationResponse, UNNotificationSound,
+    UNTextInputNotificationAction, UNTextInputNotificationResponse,
     UNUserNotificationCenter as Center, UNUserNotificationCenterDelegate,
 };
 use omniwm_connect::{Notification, NotificationCommand, home, ipc_codec, timeout};
 use serde_json::{Value, json};
 use smol::net::unix::UnixStream;
 use std::{
+    collections::{BTreeMap, HashSet},
+    hash::{DefaultHasher, Hash, Hasher},
     path::PathBuf,
+    ptr::NonNull,
     sync::mpsc::{self, Sender},
     time::Duration,
 };
 
-async fn dismiss(socket: PathBuf, identifier: String) -> Result<()> {
+async fn send_action(socket: PathBuf, name: &str, args: Value) -> Result<()> {
     let mut ipc = Framed::new(UnixStream::connect(socket).await?, ipc_codec());
-    ipc.send(json!(["action","hide","dismiss",{"identifier":identifier}]).to_string())
+    ipc.send(json!(["action", "notification", name, args]).to_string())
         .await?;
     while let Some(line) = ipc.next().await {
         let reply: Value = serde_json::from_str(&line?)?;
-        if reply[0] == "result" && reply[1] == "hide" {
+        if reply[0] == "result" && reply[1] == "notification" {
             ensure!(
                 reply[2] == true,
                 "{}",
-                reply[3].as_str().unwrap_or("dismissal failed")
+                reply[3].as_str().unwrap_or("notification action failed")
             );
             return Ok(());
         }
@@ -46,11 +50,42 @@ async fn dismiss(socket: PathBuf, identifier: String) -> Result<()> {
     bail!("daemon disconnected")
 }
 
-fn category() -> &'static NSString {
-    ns_string!("android.clearable")
-}
-fn dismiss_action() -> &'static NSString {
-    ns_string!("android.dismiss")
+fn respond(response: &UNNotificationResponse) -> Result<()> {
+    let request = response.notification().request();
+    let info = request.content().userInfo();
+    let value = |key| {
+        info.objectForKey(key)
+            .and_then(|v| v.downcast::<NSString>().ok())
+            .map(|s| s.to_string())
+    };
+    let action = response.actionIdentifier().to_string();
+    let mut args = json!({"identifier":request.identifier().to_string()});
+    let name = match action.as_str() {
+        "android.dismiss" => "dismiss",
+        "android.reply" => {
+            let Some(input) = response.downcast_ref::<UNTextInputNotificationResponse>() else {
+                return Ok(());
+            };
+            args["message"] = json!(input.userText().to_string());
+            args["requestReplyId"] = json!(value(ns_string!("requestReplyId")));
+            "notificationReply"
+        }
+        _ => {
+            let Some(title) = action.strip_prefix("android.action.") else {
+                return Ok(());
+            };
+            args["action"] = json!(title);
+            "notificationAction"
+        }
+    };
+    // Launch Services doesn't inherit the sending daemon's environment.
+    let socket = value(ns_string!("socket"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home().join("ipc.sock"));
+    smol::block_on(timeout(
+        Duration::from_secs(3),
+        send_action(socket, name, args),
+    ))?
 }
 
 define_class!(
@@ -65,19 +100,8 @@ define_class!(
     unsafe impl UNUserNotificationCenterDelegate for Delegate {
         #[unsafe(method(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:))]
         fn respond(&self, _: &Center, response: &UNNotificationResponse, done: &DynBlock<dyn Fn()>) {
-            if &*response.actionIdentifier() == dismiss_action() {
-                let request = response.notification().request();
-                if &*request.content().categoryIdentifier() == category() {
-                    // Launch Services doesn't inherit the sending daemon's environment.
-                    let socket = request.content().userInfo().objectForKey(ns_string!("socket"))
-                        .and_then(|v| v.downcast::<NSString>().ok())
-                        .map(|v| PathBuf::from(v.to_string())).unwrap_or_else(||home().join("ipc.sock"));
-                    let action = dismiss(socket, request.identifier().to_string());
-                    let result = smol::block_on(timeout(Duration::from_secs(3), action));
-                    if !matches!(result, Ok(Ok(()))) {
-                        eprintln!("Cannot dismiss Android notification: {result:?}");
-                    }
-                }
+            if let Err(e) = respond(response) {
+                eprintln!("Cannot perform Android notification action: {e}");
             }
             done.call(());
             let _ = self.ivars().send(());
@@ -96,19 +120,99 @@ fn register(sender: Sender<()>) -> Retained<Delegate> {
     let delegate: Retained<Delegate> = unsafe { msg_send![super(receiver), init] };
     let center = Center::currentNotificationCenter();
     center.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
-    let action = UNNotificationAction::actionWithIdentifier_title_options(
-        dismiss_action(),
-        ns_string!("Hide"),
-        UNNotificationActionOptions::AuthenticationRequired,
-    );
-    let category = UNNotificationCategory::categoryWithIdentifier_actions_intentIdentifiers_options(
-        category(),
-        &NSArray::from_retained_slice(&[action]),
+    delegate
+}
+
+fn category_id(note: &Notification) -> Option<String> {
+    if note.actions.is_empty() && note.reply_id.is_none() {
+        return note.clearable.then(|| "android.clearable".into());
+    }
+    let mut hash = DefaultHasher::new();
+    (&note.actions, note.reply_id.is_some(), note.clearable).hash(&mut hash);
+    Some(format!("android.{:016x}", hash.finish()))
+}
+
+fn category(id: &str, note: &Notification) -> Retained<UNNotificationCategory> {
+    let options = UNNotificationActionOptions::AuthenticationRequired;
+    let mut actions = Vec::new();
+    if note.reply_id.is_some() {
+        actions.push(UNTextInputNotificationAction::actionWithIdentifier_title_options_textInputButtonTitle_textInputPlaceholder(
+            ns_string!("android.reply"), ns_string!("Reply"), options, ns_string!("Send"), ns_string!("Reply…"),
+        ).into_super());
+    }
+    for title in &note.actions {
+        let label = match title.as_str() {
+            "Hide" if note.clearable => "Hide (Android)",
+            "Reply" if note.reply_id.is_some() => "Reply (Android)",
+            _ => title,
+        };
+        actions.push(UNNotificationAction::actionWithIdentifier_title_options(
+            &NSString::from_str(&format!("android.action.{title}")),
+            &NSString::from_str(label),
+            options,
+        ));
+    }
+    if note.clearable {
+        actions.push(UNNotificationAction::actionWithIdentifier_title_options(
+            ns_string!("android.dismiss"),
+            ns_string!("Hide"),
+            options,
+        ));
+    }
+    UNNotificationCategory::categoryWithIdentifier_actions_intentIdentifiers_options(
+        &NSString::from_str(id),
+        &NSArray::from_retained_slice(&actions),
         &NSArray::new(),
         UNNotificationCategoryOptions::empty(),
-    );
-    center.setNotificationCategories(&NSSet::from_retained_slice(&[category]));
-    delegate
+    )
+}
+
+fn register_categories(batch: &[NotificationCommand]) -> Result<()> {
+    let mut new = BTreeMap::new();
+    for command in batch {
+        if let NotificationCommand::Show(note, _) = command
+            && let Some(id) = category_id(note)
+        {
+            new.entry(id).or_insert_with(|| note.clone());
+        }
+    }
+    if new.is_empty() {
+        return Ok(());
+    }
+
+    // setNotificationCategories replaces the entire set, including menus on older banners.
+    let center = Center::currentNotificationCenter();
+    let (tx, rx) = mpsc::channel();
+    center.getDeliveredNotificationsWithCompletionHandler(&RcBlock::new(
+        move |items: NonNull<NSArray<UNNotification>>| {
+            // SAFETY: the center supplies a non-null array for the duration of this callback.
+            let live: HashSet<_> = unsafe { items.as_ref() }
+                .iter()
+                .map(|n| n.request().content().categoryIdentifier().to_string())
+                .collect();
+            let _ = tx.send(live);
+        },
+    ));
+    let live = rx.recv_timeout(Duration::from_secs(5))?;
+    let (tx, rx) = mpsc::channel();
+    center.getNotificationCategoriesWithCompletionHandler(&RcBlock::new(
+        move |old: NonNull<NSSet<UNNotificationCategory>>| {
+            // SAFETY: the set is valid while the completion handler is running.
+            let mut categories: Vec<_> = unsafe { old.as_ref() }
+                .iter()
+                .filter(|c| {
+                    let id = c.identifier().to_string();
+                    live.contains(&id) && !new.contains_key(&id)
+                })
+                .collect();
+            categories.extend(new.iter().map(|(id, note)| category(id, note)));
+            Center::currentNotificationCenter()
+                .setNotificationCategories(&NSSet::from_retained_slice(&categories));
+            let _ = tx.send(());
+        },
+    ));
+    rx.recv_timeout(Duration::from_secs(5))?;
+    Ok(())
 }
 
 fn deliver(batch: Vec<NotificationCommand>) -> Result<()> {
@@ -129,7 +233,8 @@ fn deliver(batch: Vec<NotificationCommand>) -> Result<()> {
             "Enable OmniWM Connect in System Settings > Notifications"
         );
     }
-    let mut result = Ok(());
+    // A category lookup failure must not suppress the notifications themselves.
+    let mut result = register_categories(&batch);
     for command in batch {
         let delivered = match command {
             NotificationCommand::Show(note, sound) => show(&note, sound),
@@ -179,10 +284,14 @@ fn main() -> Result<()> {
 fn show(note: &Notification, sound: bool) -> Result<()> {
     autoreleasepool(|_| {
         let content = UNMutableNotificationContent::new();
-        if note.clearable {
-            content.setCategoryIdentifier(category());
+        if let Some(id) = category_id(note) {
+            content.setCategoryIdentifier(&NSString::from_str(&id));
             let socket = NSString::from_str(&home().join("ipc.sock").to_string_lossy());
-            let info = NSDictionary::from_slices(&[ns_string!("socket")], &[&*socket]);
+            let reply_id = NSString::from_str(note.reply_id.as_deref().unwrap_or_default());
+            let info = NSDictionary::from_slices(
+                &[ns_string!("socket"), ns_string!("requestReplyId")],
+                &[&*socket, &*reply_id],
+            );
             // SAFETY: both key and value are immutable property-list strings.
             unsafe { content.setUserInfo(info.cast_unchecked()) };
         }

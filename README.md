@@ -53,15 +53,25 @@ The daemon generates its own key pair. Pair again when switching from Soduto.
 
 ## Notifications
 
-Homebrew runs the standalone daemon. It starts the helper only to show or remove notifications, sending batches over a private pipe. The helper exits after processing each batch. macOS can launch it again to handle **Hide**. Keep the app installed if you use Notification Center.
+Homebrew runs the standalone daemon. It starts the helper only to show or remove notifications, sending batches over a private pipe. The helper exits after processing each batch. macOS launches it again when you choose a notification action.
 
 When upgrading from the old helper (`co.myrt.kdeconnect-daemon`), allow notifications once for the new helper (`co.myrt.omniwm-connect.notifications`). If System Settings → Notifications lists OmniWM Connect twice, choose the entry with the blue phone icon.
 
-Hover over a new Android notification on the Mac and click **Hide** to dismiss it on both devices. The phone must be connected and the notification must still be active. Only notifications that Android marks as dismissible have this action.
+Hover over an Android notification on the Mac and open **Options**. If only one action is available, macOS may show it directly. The phone must be connected and the notification must still be active.
 
-The standard close button dismisses the notification on the Mac only. Dismissing a notification on Android also removes it from the Mac. Notifications marked `silent` appear only over IPC, so reconnecting does not replay old banners. macOS selects the banner icon from the notification helper. Individual Android app icons and message replies are currently unsupported.
+- **Reply** opens a native text field when Android offers a quick reply. Type your message and choose **Send**.
+- Android actions such as **Mark as Read** and **Archive** keep their original labels and run on the phone. KDE Connect may omit actions that open an Android activity. Only the phone decides whether an action clears the notification.
+- **Hide** dismisses a clearable notification on both devices. An Android button with the same name is labeled **Hide (Android)**.
+
+The standard close button dismisses the notification on the Mac only. Dismissing a notification on Android also removes it from the Mac. Notifications marked `silent` appear only over IPC, so reconnecting does not replay old banners. macOS selects the banner icon from the notification helper. Individual Android app icons are currently unsupported.
 
 The daemon keeps notification text in memory. Local IPC clients running as the same user, including the widget, receive this text. macOS may keep delivered notifications in Notification Center.
+
+### Phone calls
+
+Enable **Telephony notifier** for this Mac in KDE Connect on Android. Allow **Phone** and **Call logs**. **Contacts** is optional for caller names. In `omniwm-connect status`, `supportsTelephony` reports whether the connected device advertises call events. It cannot confirm Android permissions.
+
+An incoming cellular call shows the caller's name, phone number or **Unknown caller**. The banner disappears when the call is answered, ends or the phone disconnects. A missed call produces a separate alert. These alerts follow `system_notifications` and `sound`. Messenger calls depend on what each app shares through ordinary notifications.
 
 ## Clipboard
 
@@ -135,15 +145,21 @@ The daemon stores the Mac's private key and certificate in `identity.pem` and pa
 The Unix socket at `~/.config/omniwm-connect/ipc.sock` has mode `0600`. Each line contains a JSON array of up to 64 KiB including the newline. Clients receive initial `devices` and `notifications` snapshots followed by updates and events. When run without arguments, the provider forwards these messages to stdout, accepts commands on stdin, and adds a `connected` state. On disconnect it clears its state and reconnects without replaying commands.
 
 ```jsonl
-["state","devices",[{"id":"DEVICE_ID","name":"Phone","online":true,"paired":true,"pairing":null,"battery":61,"charging":true,"address":"192.168.1.25","supportsConnectivity":true,"networks":[{"networkType":"LTE","signalStrength":3,"name":"Mobile","slot":1}],"canSendClipboard":false,"canRing":true,"notifications":0}]]
+["state","devices",[{"id":"DEVICE_ID","name":"Phone","online":true,"paired":true,"pairing":null,"battery":61,"charging":true,"address":"192.168.1.25","supportsConnectivity":true,"supportsTelephony":true,"networks":[{"networkType":"LTE","signalStrength":3,"name":"Mobile","slot":1}],"canSendClipboard":false,"canRing":true,"notifications":0}]]
 ["state","notifications",[]]
 ["action","r42","ring",{"device":"DEVICE_ID"}]
 ["result","r42",true,true]
-["event","notification",{"device":"DEVICE_ID","id":"123","app":"Chat","title":"Alex","text":"Hello","silent":false,"clearable":true}]
+["event","notification",{"device":"DEVICE_ID","id":"123","app":"Chat","title":"Alex","text":"Hello","silent":false,"clearable":true,"actions":["Mark as Read"],"requestReplyId":"REPLY_ID"}]
+["action","a1","notificationAction",{"identifier":"DEVICE_ID/123","action":"Mark as Read"}]
+["action","a2","notificationReply",{"identifier":"DEVICE_ID/123","requestReplyId":"REPLY_ID","message":"Hello!"}]
 ["event","cancel",{"device":"DEVICE_ID","id":"123"}]
 ```
 
 `status` and `discover` take an empty object. `pair`, `reject`, `unpair`, `ring`, and `refresh` require a `device` field. `accept` requires both `device` and `code`. The notification helper sends `dismiss` with `identifier` set to `DEVICE_ID/NOTIFICATION_ID`. The daemon checks that the device is paired and online and that the notification is active and clearable. On failure the third response field is `false` and the fourth contains an error message.
+
+The optional `actions` and `requestReplyId` fields describe available actions. Use the exact action label or current reply ID. The daemon rejects unknown actions, stale reply IDs, blank replies and replies longer than 8,192 UTF-8 bytes. A successful response means the packet was queued for the phone. Replies are never replayed on reconnect.
+
+While the phone rings, the notification snapshot includes `kdeconnect.telephony.ringing`. Missed calls emit a `notification` event with ID `kdeconnect.telephony.missedCall` without increasing the active notification count.
 
 The notification snapshot holds up to 64 entries across all devices, limited to 64,000 bytes of JSON. The `text` field holds up to 2,048 UTF-8 bytes. The `clearable` field indicates whether Android allows dismissal. When a phone disconnects, the daemon clears its data and requests it again on reconnection.
 
@@ -166,7 +182,7 @@ brew services start omniwm-connect
 - `luau tests/widget.luau` checks the bar, panel, and action targets with simulated phone data.
 - `make smoke` tests the daemon with temporary settings and an independent KDE Connect peer on localhost using protocol versions 7 and 8. It requires Python 3 and the OpenSSL CLI. Broadcasts, mDNS, and macOS notifications are disabled.
 - `python3 tests/smoke.py --prefix "$(brew --prefix omniwm-connect)"` runs the same tests against the installed package.
-- After `make build`, run `python3 tests/smoke.py --notification-action` to test the native action interactively. Click **Hide** on the test banner within two minutes. The test uses its own IPC socket and checks the cancellation request and notification count.
+- Add `--notification-action` to the smoke test to check a native action interactively. Choose **Hide**, **Mark as Read** or **Reply** with `OK` on the test banner within two minutes. The test uses its own IPC socket and checks the packet received by the simulated phone and the notification count.
 - `cargo run` starts the daemon in a terminal. To enable system notifications, pass the path to the packaged helper executable as the first argument, as the Homebrew service does. Stop the service before running a foreground copy.
 
 The network implementation supports versions 7 and 8 of the [KDE Connect protocol](https://github.com/KDE/kdeconnect-meta/blob/master/protocol.md). The widget uses the [OmniWM provider protocol](https://github.com/OmniNull/OmniWM/blob/ecc0cf6de/website/src/content/docs/omnishell/reference/providers.mdx).

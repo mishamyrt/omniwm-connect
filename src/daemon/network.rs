@@ -1,6 +1,9 @@
 use super::{
     Shared, clipboard,
-    hub::{BATTERY, CONNECTIVITY, CONNECTIVITY_REQUEST, Link, NOTE, RING, packet},
+    hub::{
+        BATTERY, CONNECTIVITY, CONNECTIVITY_REQUEST, Link, NOTE, NOTE_ACTION, NOTE_REPLY, RING,
+        TELEPHONY, packet,
+    },
 };
 use anyhow::{Context, Result, ensure};
 use async_openssl::SslStream;
@@ -131,6 +134,7 @@ async fn handshake(
             accepts_clipboard_connect: supports("incomingCapabilities", clipboard::CONNECT),
             can_ring: supports("incomingCapabilities", RING),
             supports_connectivity: supports("outgoingCapabilities", CONNECTIVITY),
+            supports_telephony: supports("outgoingCapabilities", TELEPHONY),
             accepts_connectivity_request: supports("incomingCapabilities", CONNECTIVITY_REQUEST),
             outgoing,
             opened: std::time::Instant::now(),
@@ -254,10 +258,12 @@ pub async fn run(executor: &LocalExecutor<'_>, hub: Shared) -> Result<()> {
     }
     let listener = listener.context("no free KDE Connect TCP port")?;
     let port = listener.local_addr()?.port();
-    let mut incoming = vec![BATTERY, NOTE, CONNECTIVITY];
+    let mut incoming = vec![BATTERY, NOTE, CONNECTIVITY, TELEPHONY];
     let mut outgoing = vec![
         "kdeconnect.battery.request",
         "kdeconnect.notification.request",
+        NOTE_ACTION,
+        NOTE_REPLY,
         CONNECTIVITY_REQUEST,
         RING,
     ];
@@ -456,7 +462,9 @@ mod tests {
                 remote
                     .send(packet(
                         NOTE,
-                        json!({"id":"msg","title":"Test","text":"Hello 👋"}),
+                        json!({"id":"msg","title":"Test","text":"Hello 👋",
+                            "actions":["Отметить", null, "", "Отметить", "Hide"],
+                            "requestReplyId":"thread-1"}),
                     ))
                     .await?;
                 loop {
@@ -464,6 +472,8 @@ mod tests {
                     if frame[1] == "notification" {
                         assert_eq!(frame[2]["text"], "Hello 👋");
                         assert_eq!(frame[2]["clearable"], false);
+                        assert_eq!(frame[2]["actions"], json!(["Отметить", "Hide"]));
+                        assert_eq!(frame[2]["requestReplyId"], "thread-1");
                         break;
                     }
                 }
@@ -481,6 +491,46 @@ mod tests {
                 assert_eq!(state[0]["battery"], 72);
                 assert_eq!(state[0]["charging"], true);
                 assert_eq!(state[0]["notifications"], 1);
+                let identifier = format!("{id}/msg");
+                let button = json!({"identifier":identifier,"action":"Отметить"});
+                let reply =
+                    json!({"identifier":identifier,"requestReplyId":"thread-1","message":"Да 👋"});
+                for (name, invalid) in [
+                    (
+                        "notificationAction",
+                        json!({"identifier":identifier,"action":"Unknown"}),
+                    ),
+                    (
+                        "notificationReply",
+                        json!({"identifier":identifier,"requestReplyId":"old","message":"Wrong chat"}),
+                    ),
+                    (
+                        "notificationReply",
+                        json!({"identifier":identifier,"requestReplyId":"thread-1","message":"  "}),
+                    ),
+                ] {
+                    assert!(mac.lock().unwrap().action(name, &invalid).is_err());
+                }
+                for (name, params, kind, expected) in [
+                    (
+                        "notificationAction",
+                        &button,
+                        NOTE_ACTION,
+                        json!({"key":"msg","action":"Отметить"}),
+                    ),
+                    (
+                        "notificationReply",
+                        &reply,
+                        NOTE_REPLY,
+                        json!({"requestReplyId":"thread-1","message":"Да 👋"}),
+                    ),
+                ] {
+                    io.send(json!(["action", "test", name, params]).to_string())
+                        .await?;
+                    let msg: Value = serde_json::from_str(&remote.next().await.unwrap()?)?;
+                    assert_eq!(msg["type"], kind);
+                    assert_eq!(msg["body"], expected);
+                }
                 io.send(json!(["action", "r42", "ring", args]).to_string())
                     .await?;
                 let msg: Value = serde_json::from_str(&remote.next().await.unwrap()?)?;
@@ -494,6 +544,18 @@ mod tests {
                         break;
                     }
                 }
+                assert!(
+                    mac.lock()
+                        .unwrap()
+                        .action("notificationAction", &button)
+                        .is_err()
+                );
+                assert!(
+                    mac.lock()
+                        .unwrap()
+                        .action("notificationReply", &reply)
+                        .is_err()
+                );
                 assert_eq!(
                     mac.lock().unwrap().action("status", &Value::Null)?[0]["notifications"],
                     0

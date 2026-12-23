@@ -104,6 +104,14 @@ pub struct Notification {
     pub text: String,
     pub silent: bool,
     pub clearable: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<String>,
+    #[serde(
+        default,
+        rename = "requestReplyId",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reply_id: Option<String>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
